@@ -154,11 +154,15 @@ function getTurnEntry(committedFiber, conversationId) {
     const entry = ownValue(props, 'entry');
     const turn = ownValue(entry, 'turn');
     const items = ownValue(turn, 'items');
-    if (Array.isArray(items) && ownValue(entry, 'conversationId') === conversationId) {
+    const entryConversationId = ownValue(entry, 'conversationId');
+    const isLocalConversation = typeof entryConversationId === 'string' &&
+      entryConversationId.startsWith('local-chatgpt:') &&
+      entryConversationId.length > 'local-chatgpt:'.length;
+    if (Array.isArray(items) && (entryConversationId === conversationId || isLocalConversation)) {
       const entryId = ownValue(entry, 'id');
       if (typeof entryId !== 'string' || !entryId) return null;
 
-      return { entry, turn, items };
+      return { entry, turn, items, isLocalConversation };
     }
     fiber = fiber.return;
   }
@@ -193,15 +197,15 @@ function findLiveSnapshot(committedFiber, turnInfo) {
 
   const seenFibers = new Set();
   let owner = committedFiber;
-  owners: for (let depth = 0; owner && depth < 400; depth++, owner = owner.return) {
-    if (seenFibers.has(owner)) return null;
+  for (let depth = 0; owner && depth < 400; depth++, owner = owner.return) {
+    if (seenFibers.has(owner)) return { unusable: true };
     seenFibers.add(owner);
     if (ownValue(owner.memoizedProps, 'conversationId') !== turnInfo.entry.conversationId) continue;
 
     let hook = owner.memoizedState;
     const seenHooks = new Set();
     while (hook && remaining > 0) {
-      if (seenHooks.has(hook)) return null;
+      if (seenHooks.has(hook)) return { unusable: true };
       seenHooks.add(hook);
       remaining--;
       const state = ownValue(hook, 'memoizedState');
@@ -209,13 +213,14 @@ function findLiveSnapshot(committedFiber, turnInfo) {
       if (Array.isArray(state)) addCandidate(state[0]);
       hook = ownValue(hook, 'next');
     }
-    if (hook || remaining <= 0) break owners;
+    if (hook || remaining <= 0) return { unusable: true };
 
     const updateQueue = owner.updateQueue;
     const memoCache = ownValue(updateQueue, 'memoCache');
     const memoData = ownValue(memoCache, 'data');
-    if (!inspectMemoCache(memoData)) break owners;
+    if (!inspectMemoCache(memoData)) return { unusable: true };
   }
+  if (owner) return { unusable: true };
 
   const valid = [];
   for (const snapshot of candidates) {
@@ -237,14 +242,14 @@ function findLiveSnapshot(committedFiber, turnInfo) {
         ownValue(ownValue(userMessage, 'author'), 'role') !== 'user') continue;
     valid.push({ snapshot, mapping, renderedConversation });
   }
-  if (!valid.length) return null;
+  if (!valid.length) return candidates.length ? { unusable: true } : null;
 
   const firstMapping = valid[0].mapping;
-  if (valid.some(candidate => candidate.mapping !== firstMapping)) return null;
+  if (valid.some(candidate => candidate.mapping !== firstMapping)) return { unusable: true };
   const currentNodeValues = valid
     .map(candidate => ({ present: Object.prototype.hasOwnProperty.call(candidate.renderedConversation, 'current_node'), value: ownValue(candidate.renderedConversation, 'current_node') }))
     .filter(candidate => candidate.present);
-  if (currentNodeValues.some(candidate => !Object.is(candidate.value, currentNodeValues[0].value))) return null;
+  if (currentNodeValues.some(candidate => !Object.is(candidate.value, currentNodeValues[0].value))) return { unusable: true };
   return { mapping: firstMapping };
 }
 
@@ -312,14 +317,61 @@ function resolveTurnTimestamp(unit, turnInfo, mapping, role) {
   return ids.length === 1 ? chosen[0].timestamp : null;
 }
 
+// Without a snapshot, require a unique prompt in the URL's conversation.
+function getPromptTime(unit, turnInfo) {
+  if (turnInfo.isLocalConversation) return null;
+  const ids = getUnitMessageIds(unit);
+  if (ids.length !== 1 || !getTypedItemIds(turnInfo.userItem, 'user').includes(ids[0])) return null;
+
+  const times = ownValue(turnInfo.entry, 'timestampTurns');
+  if (!Array.isArray(times)) return null;
+  const prompts = times.filter(time => ownValue(time, 'role') === 'user');
+  if (prompts.length !== 1) return null;
+  const ms = ownValue(prompts[0], 'sentAtMs');
+  return Number.isFinite(ms) && ms > 0 && ms <= 8.64e15 ? ms / 1000 : null;
+}
+
+// A turn's assistant time may belong to an earlier reasoning or tool message.
+// Use it only for a one-to-one prompt/reply pair confirmed by the rendered IDs.
+function getSimpleReplyTime(unit, turnInfo, promptTime) {
+  const { entry, turn, items, userId } = turnInfo;
+  const ids = ownValue(turn, 'messageIds');
+  const times = ownValue(entry, 'timestampTurns');
+  if (promptTime == null || items.length !== 2 || items[0] !== turnInfo.userItem ||
+      !Array.isArray(ids) || ids.length !== 2 || ids[0] !== userId ||
+      !Array.isArray(times) || times.length !== 2 ||
+      times[0]?.role !== 'user' || times[1]?.role !== 'assistant') return null;
+
+  const reply = items[1];
+  const id = ids[1];
+  const unitIds = getUnitMessageIds(unit);
+  if (reply?.type !== 'assistant-message' || reply.phase !== 'final_answer' ||
+      reply.completed !== true || id === userId || reply.messageId !== id ||
+      reply.latestMessageId !== id || !Array.isArray(reply.sourceMessageIds) ||
+      reply.sourceMessageIds.length !== 1 || reply.sourceMessageIds[0] !== id ||
+      unitIds.length !== 1 || unitIds[0] !== id) return null;
+  const selected = unit.querySelector('[data-chatgpt-selection-message-id]');
+  if (selected && selected.getAttribute('data-chatgpt-selection-message-id') !== id) return null;
+
+  const ms = times[1].sentAtMs;
+  return Number.isFinite(ms) && ms >= times[0].sentAtMs && ms <= 8.64e15 ? ms / 1000 : null;
+}
+
 function addNewShellTimestamp(surface, role, timestamp) {
   const marker = role === 'user' ? 'timestampUserAdded' : 'timestampAssistantAdded';
-  if (surface.querySelector(':scope > .chatgpt-timestamp')) {
+  const existing = surface.querySelector(':scope > .chatgpt-timestamp');
+  if (timestamp == null || (useUserOnlyTimestamps && role !== 'user')) {
+    if (existing) existing.remove();
+    delete surface.dataset[marker];
+    return;
+  }
+  if (existing) {
+    const formatted = formatTimestamp(timestamp);
+    if (existing.textContent !== formatted) existing.textContent = formatted;
     surface.dataset[marker] = 'true';
     return;
   }
   delete surface.dataset[marker];
-  if (useUserOnlyTimestamps && role !== 'user') return;
   surface.insertBefore(createTimestampSpan(timestamp), surface.firstChild);
   surface.dataset[marker] = 'true';
 }
@@ -346,16 +398,27 @@ function inspectNewShellTurn(turn, conversationId) {
   turnInfo.userId = ownValue(turnInfo.userItem, 'messageId') || ownValue(turnInfo.userItem, 'serverMessageId');
   if (typeof turnInfo.userId !== 'string' || !turnInfo.userId) return result;
 
-  const liveMapping = findLiveSnapshot(committedFiber, turnInfo);
-  if (!liveMapping) return result;
-  result.liveSnapshotFound = true;
-
-  result.userTimestamp = resolveTurnTimestamp(
-    getSemanticUnit(turn, 'user'), turnInfo, liveMapping.mapping, 'user'
-  );
-  result.assistantTimestamp = resolveTurnTimestamp(
-    getSemanticUnit(turn, 'assistant'), turnInfo, liveMapping.mapping, 'assistant'
-  );
+  const snapshot = findLiveSnapshot(committedFiber, turnInfo);
+  if (snapshot?.unusable) return result;
+  const userUnit = getSemanticUnit(turn, 'user');
+  if (!snapshot) {
+    result.userTimestamp = getPromptTime(userUnit, turnInfo);
+    result.assistantTimestamp = getSimpleReplyTime(
+      getSemanticUnit(turn, 'assistant'), turnInfo, result.userTimestamp
+    );
+  } else {
+    result.liveSnapshotFound = true;
+    result.userTimestamp = resolveTurnTimestamp(userUnit, turnInfo, snapshot.mapping, 'user');
+    if (!turnInfo.isLocalConversation || result.userTimestamp != null) {
+      result.assistantTimestamp = resolveTurnTimestamp(
+        getSemanticUnit(turn, 'assistant'), turnInfo, snapshot.mapping, 'assistant'
+      );
+    }
+  }
+  if (getCurrentConversationId() !== conversationId) {
+    result.userTimestamp = null;
+    result.assistantTimestamp = null;
+  }
   return result;
 }
 
@@ -371,14 +434,10 @@ function addNewShellTimestamps() {
 
   getNewShellTurns().forEach(turn => {
     const result = inspectNewShellTurn(turn, conversationId);
-    if (result.userTimestamp != null) {
-      const userSurface = turn.querySelector('[data-user-message-bubble]');
-      if (userSurface) addNewShellTimestamp(userSurface, 'user', result.userTimestamp);
-    }
-    if (!useUserOnlyTimestamps && result.assistantTimestamp != null) {
-      const assistantSurface = turn.querySelector('[data-markdown-text-style="assistant-message"]');
-      if (assistantSurface) addNewShellTimestamp(assistantSurface, 'assistant', result.assistantTimestamp);
-    }
+    const userSurface = turn.querySelector('[data-user-message-bubble]');
+    if (userSurface) addNewShellTimestamp(userSurface, 'user', result.userTimestamp);
+    const assistantSurface = turn.querySelector('[data-markdown-text-style="assistant-message"]');
+    if (assistantSurface) addNewShellTimestamp(assistantSurface, 'assistant', result.assistantTimestamp);
   });
 }
 
